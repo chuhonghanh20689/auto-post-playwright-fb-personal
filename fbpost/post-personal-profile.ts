@@ -2,7 +2,7 @@ import { chromium, BrowserContext, Locator, Page } from "@playwright/test";
 import fs from "fs";
 import path from "path";
 
-const FILE_VERSION = "PERSONAL_PROFILE_STORY_PREPOST_SAVE_V5";
+const FILE_VERSION = "PERSONAL_PROFILE_DIRECT_POST_COMPOSER_V8";
 
 type Caption = {
   keyword: string;
@@ -420,55 +420,13 @@ async function fillCaption(
   await textbox.click();
   await textbox.fill(caption);
 
+  // Blur the caption field so Facebook closes the hashtag autocomplete.
+  // This does not click a navigation control or leave the composer.
+  await textbox.evaluate((element) => {
+    (element as HTMLElement).blur();
+  }).catch(() => undefined);
+
   await page.waitForTimeout(700);
-}
-
-/*
- * Facebook có thể mở popup gợi ý sau khi nhập caption.
- * Đóng popup trước khi tìm Photo/video.
- */
-async function dismissComposerSuggestions(
-  page: Page
-): Promise<void> {
-  const titleCandidates = [
-    page
-      .getByText(
-        "Create post",
-        { exact: true }
-      )
-      .last(),
-
-    page
-      .getByText(
-        "Tạo bài viết",
-        { exact: true }
-      )
-      .last()
-  ];
-
-  for (
-    const locator of titleCandidates
-  ) {
-    if (
-      await locator
-        .isVisible()
-        .catch(() => false)
-    ) {
-      await locator
-        .click()
-        .catch(() => {});
-
-      await page.waitForTimeout(600);
-
-      return;
-    }
-  }
-
-  await page.keyboard
-    .press("Escape")
-    .catch(() => {});
-
-  await page.waitForTimeout(600);
 }
 
 /* ============================================================
@@ -481,8 +439,11 @@ async function findPhotoVideoButton(
   const selectors = [
     '[aria-label*="Photo/video"]',
     '[aria-label*="Photo / video"]',
+    '[aria-label*="Add photos or videos"]',
+    '[aria-label*="Add photo or video"]',
     '[aria-label*="Ảnh/video"]',
-    '[aria-label*="Ảnh / video"]'
+    '[aria-label*="Ảnh / video"]',
+    '[aria-label*="Thêm ảnh hoặc video"]'
   ];
 
   for (const selector of selectors) {
@@ -500,11 +461,25 @@ async function findPhotoVideoButton(
     }
   }
 
+  // Facebook's current personal composer uses this exact dropzone label.
+  // Clicking it directly also dismisses the hashtag autocomplete without
+  // navigating away from the unfinished composer.
+  const addPhotosText = page.getByText(
+    "Add photos or videos",
+    { exact: true }
+  ).last();
+
+  if (await addPhotosText.isVisible().catch(() => false)) {
+    return addPhotosText;
+  }
+
   return await findVisibleText(
     page,
     [
-      /Photo\/video/i,
-      /Ảnh\/video/i
+      /Photo\s*\/?\s*video/i,
+      /Add photos? or videos?/i,
+      /Thêm ảnh hoặc video/i,
+      /Ảnh\s*\/?\s*video/i
     ]
   );
 }
@@ -513,116 +488,98 @@ async function uploadImages(
   page: Page,
   imagePaths: string[]
 ): Promise<void> {
-  if (
-    imagePaths.length === 0
-  ) {
-    throw new Error(
-      "Bài này không có ảnh."
-    );
+  if (imagePaths.length === 0) {
+    throw new Error("Bài này không có ảnh.");
   }
 
-  for (
-    const imagePath of imagePaths
-  ) {
-    if (
-      !fs.existsSync(imagePath)
-    ) {
-      throw new Error(
-        `Không tìm thấy ảnh:\n${imagePath}`
-      );
+  for (const imagePath of imagePaths) {
+    if (!fs.existsSync(imagePath)) {
+      throw new Error(`Không tìm thấy ảnh:\n${imagePath}`);
     }
   }
 
-  console.log(
-    `🖼️ Upload ${imagePaths.length} ảnh...`
-  );
+  console.log(`🖼️ Upload ${imagePaths.length} ảnh...`);
 
-  const button =
-    await findPhotoVideoButton(
-      page
+  // Facebook thường render input[type=file] ẩn bên trong composer.
+  // setInputFiles() tác động trực tiếp lên input, không cần click dropzone
+  // (vốn có thể bị lớp autocomplete hashtag che hoặc chặn pointer events).
+  const allFileInputs = page.locator('input[type="file"]');
+  const inputCount = await allFileInputs.count();
+  console.log(`🔎 Số input[type=file] đang có: ${inputCount}`);
+
+  if (inputCount > 0) {
+    const imageInputs = page.locator(
+      'input[type="file"][accept*="image"]'
+    );
+    const imageInputCount = await imageInputs.count();
+
+    // Ưu tiên input nhận ảnh; chỉ dùng input cuối cùng làm fallback
+    // nếu Facebook không công khai thuộc tính accept.
+    const targetInput = imageInputCount > 0
+      ? imageInputs.last()
+      : allFileInputs.last();
+
+    const accept = await targetInput.getAttribute('accept').catch(() => null);
+    console.log(
+      `📎 Dùng file input trực tiếp (accept=${accept ?? 'không khai báo'}).`
     );
 
-  if (!button) {
-    throw new Error(
-      "Không tìm thấy nút Photo/video."
-    );
-  }
-
-  /*
-   * Bắt filechooser trước khi click.
-   */
-  const chooserPromise =
-    page
-      .waitForEvent(
-        "filechooser",
-        {
-          timeout:
-            ACTION_TIMEOUT
-        }
-      )
-      .catch(
-        () => null
-      );
-
-  await button.click({
-    timeout:
-      ACTION_TIMEOUT
-  });
-
-  const chooser =
-    await chooserPromise;
-
-  if (chooser) {
-    await chooser.setFiles(
-      imagePaths
-    );
+    await targetInput.setInputFiles(imagePaths, {
+      timeout: ACTION_TIMEOUT
+    });
 
     console.log(
-      `✅ Đã gửi ${imagePaths.length} ảnh vào file chooser.`
+      `✅ Đã gán ${imagePaths.length} ảnh trực tiếp vào input[type=file].`
     );
-
-    await page.waitForTimeout(
-      5_000
-    );
-
+    await page.waitForTimeout(5_000);
     return;
   }
 
-  /*
-   * Fallback input[type=file].
-   */
-  await page.waitForTimeout(
-    700
-  );
-
-  const inputs =
-    page.locator(
-      'input[type="file"]'
+  // Chỉ khi composer chưa tạo input file mới thử click vùng upload.
+  console.log('⚠️ Chưa có input[type=file], thử kích hoạt vùng Add photos or videos...');
+  const uploadArea = await findPhotoVideoButton(page);
+  if (!uploadArea) {
+    throw new Error(
+      'Không tìm thấy file input hoặc vùng Add photos or videos trong composer.'
     );
+  }
 
-  const inputCount =
-    await inputs.count();
+  const chooserPromise = page.waitForEvent('filechooser', {
+    timeout: ACTION_TIMEOUT
+  }).catch(() => null);
 
-  if (inputCount > 0) {
-    await inputs
-      .last()
-      .setInputFiles(
-        imagePaths
-      );
+  // Không force click: nếu bị overlay chặn thì dừng rõ ràng thay vì click nhầm.
+  await uploadArea.click({ timeout: ACTION_TIMEOUT });
+  const chooser = await chooserPromise;
 
-    console.log(
-      `✅ Đã gửi ${imagePaths.length} ảnh qua input[type=file].`
+  if (chooser) {
+    await chooser.setFiles(imagePaths);
+    console.log(`✅ Đã gửi ${imagePaths.length} ảnh vào file chooser.`);
+    await page.waitForTimeout(5_000);
+    return;
+  }
+
+  // Facebook có thể tạo input sau khi mở vùng upload.
+  const inputsAfterClick = page.locator('input[type="file"]');
+  const countAfterClick = await inputsAfterClick.count();
+  if (countAfterClick > 0) {
+    const imageInputsAfterClick = page.locator(
+      'input[type="file"][accept*="image"]'
     );
+    const targetInput = await imageInputsAfterClick.count() > 0
+      ? imageInputsAfterClick.last()
+      : inputsAfterClick.last();
 
-    await page.waitForTimeout(
-      5_000
-    );
-
+    await targetInput.setInputFiles(imagePaths, {
+      timeout: ACTION_TIMEOUT
+    });
+    console.log(`✅ Đã gửi ${imagePaths.length} ảnh qua input được tạo sau khi click.`);
+    await page.waitForTimeout(5_000);
     return;
   }
 
   throw new Error(
-    "Facebook không mở file picker/file input để upload ảnh."
+    'Facebook không tạo file input và cũng không mở file chooser sau khi click vùng upload.'
   );
 }
 
@@ -700,26 +657,38 @@ async function findNextButton(
 
 async function clickNextAfterUpload(
   page: Page
-): Promise<void> {
-  const deadline = Date.now() + 20_000;
+): Promise<boolean> {
+  // Facebook currently has two composer variants:
+  // 1) a multi-step flow with Next, then Post settings;
+  // 2) a direct composer where Post is already available after media upload.
+  // Return true only when we actually advanced to the multi-step settings flow.
+  const deadline = Date.now() + 12_000;
 
   while (Date.now() < deadline) {
     const next = await findNextButton(page);
     if (next) {
-      console.log("➡️ Ảnh đã upload. Click Next...");
+      console.log("➡️ Ảnh đã upload. Phát hiện luồng nhiều bước, click Next...");
       await next.click({ timeout: ACTION_TIMEOUT });
       await page.waitForTimeout(2_000);
-      console.log("✅ Đã click Next.");
-      return;
+      console.log("✅ Đã click Next; tiếp tục kiểm tra Post settings.");
+      return true;
     }
-    await page.waitForTimeout(500);
+
+    const postButton = await findPostButton(page);
+    if (postButton) {
+      console.log(
+        "✅ Facebook đang dùng composer đăng trực tiếp: đã thấy nút Post, bỏ qua bước Next."
+      );
+      return false;
+    }
+
+    await page.waitForTimeout(400);
   }
 
   throw new Error(
-    "Không tìm thấy nút Next/Tiếp sau khi upload 4 ảnh."
+    "Sau khi upload ảnh, không tìm thấy Next/Tiếp hoặc Post/Đăng."
   );
 }
-
 
 /* ============================================================
    SHARE TO STORY — ENABLE BEFORE POST
@@ -1277,11 +1246,9 @@ async function postOne(
   );
 
   /*
-   * Đóng popup gợi ý trước khi click Photo/video.
+   * Không đóng autocomplete riêng bằng Escape hoặc click heading.
+   * Click trực tiếp vùng Add photos or videos sẽ đóng gợi ý và mở upload.
    */
-  await dismissComposerSuggestions(
-    page
-  );
 
   /*
    * Upload đủ 4 ảnh trong một lần.
@@ -1291,11 +1258,18 @@ async function postOne(
     images
   );
 
-  await clickNextAfterUpload(page);
+  const hasPostSettingsStep = await clickNextAfterUpload(page);
 
-  // Facebook hiện dùng Post settings sau bước Next.
-  // Bật Share to story TRƯỚC khi click Post.
-  await enableShareToStoryBeforePost(page);
+  // Only enter Share to story settings when Facebook actually presented
+  // the multi-step flow. In the direct composer there is no Next/Post settings
+  // screen; do not wait for a control that is not part of that UI.
+  if (hasPostSettingsStep) {
+    await enableShareToStoryBeforePost(page);
+  } else {
+    console.log(
+      "ℹ️ Composer đăng trực tiếp không có màn hình Post settings/Share to story; tiếp tục đăng bằng nút Post hiện có."
+    );
+  }
 
   /*
    * TEST_MODE chỉ dùng khi cần kiểm tra UI.
