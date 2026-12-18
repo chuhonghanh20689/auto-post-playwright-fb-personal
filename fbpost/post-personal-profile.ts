@@ -2,7 +2,7 @@ import { chromium, BrowserContext, Locator, Page } from "@playwright/test";
 import fs from "fs";
 import path from "path";
 
-const FILE_VERSION = "PERSONAL_PROFILE_DIRECT_POST_COMPOSER_V8";
+const FILE_VERSION = "PERSONAL_PROFILE_POST_CONFIRMATION_V12";
 
 type Caption = {
   keyword: string;
@@ -892,8 +892,73 @@ async function enableShareToStoryBeforePost(
   );
 }
 
+async function isPostComposerOpen(page: Page): Promise<boolean> {
+  // Do not use findComposer() here: it also matches the profile's persistent
+  // "What's on your mind?" launcher after a successful post.
+  const pathname = new URL(page.url()).pathname.toLowerCase();
+  if (pathname.includes("/post/create")) return true;
+
+  // An active composer has an editable post textbox AND an enabled Post
+  // action. The profile's launcher is not contenteditable and must not count.
+  const textbox = await findPostTextbox(page);
+  if (!textbox) return false;
+
+  const postButton = await findPostButton(page);
+  return Boolean(
+    postButton &&
+    await textbox.isVisible().catch(() => false) &&
+    await postButton.isVisible().catch(() => false)
+  );
+}
+
+function normalizePostText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase()
+    // Facebook may omit emoji, punctuation, line breaks, and zero-width
+    // characters when exposing feed text through innerText.
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function getCaptionProbes(caption: string): string[] {
+  const normalized = normalizePostText(caption);
+  // Check progressively shorter distinctive prefixes because Facebook may
+  // truncate the visible post and alter punctuation/emoji in its DOM text.
+  return [52, 42, 32]
+    .map((length) => normalized.slice(0, length))
+    .filter((probe) => probe.length >= 28);
+}
+
+async function pageShowsCaption(
+  page: Page,
+  caption: string
+): Promise<boolean> {
+  const probes = getCaptionProbes(caption);
+  if (probes.length === 0) return false;
+
+  // Only inspect the profile feed after the composer is confirmed closed and
+  // Facebook has navigated away from /post/create.
+  const pathname = new URL(page.url()).pathname.toLowerCase();
+  if (pathname.includes("/post/create")) return false;
+
+  const bodyText = await page.locator("body").innerText().catch(() => "");
+  const normalizedBody = normalizePostText(bodyText);
+  const matchedProbe = probes.find((probe) => normalizedBody.includes(probe));
+
+  if (matchedProbe) {
+    console.log(
+      `✅ Đã tìm thấy đoạn caption đặc trưng (${matchedProbe.length} ký tự sau chuẩn hóa) trên trang cá nhân.`
+    );
+    return true;
+  }
+
+  return false;
+}
+
 async function publishPost(
-  page: Page
+  page: Page,
+  caption: string
 ): Promise<void> {
   let button: Locator | null = null;
   const deadline = Date.now() + 20_000;
@@ -910,26 +975,56 @@ async function publishPost(
     );
   }
 
+  // Click exactly once. If confirmation is delayed, never retry automatically
+  // because Facebook may already have accepted the post.
   try {
-    await button.click({
-      timeout: ACTION_TIMEOUT
-    });
+    console.log("🖱️ Đang click Post đúng một lần...");
+    await button.click({ timeout: ACTION_TIMEOUT });
+    console.log("✅ Playwright đã thực hiện click Post; đang xác minh kết quả...");
   } catch (error) {
     const reason =
       error instanceof Error ? error.message : String(error);
     throw new PostClickUncertainError(reason);
   }
 
-  const closeDeadline = Date.now() + 30_000;
+  const confirmDeadline = Date.now() + 45_000;
+  let composerClosed = false;
+  let postVisible = false;
+  let returnedToProfile = false;
 
-  while (Date.now() < closeDeadline) {
-    const composer = await findComposer(page);
-    if (!composer) return;
-    await page.waitForTimeout(750);
+  while (Date.now() < confirmDeadline) {
+    composerClosed = !(await isPostComposerOpen(page));
+    const currentUrl = page.url();
+    const currentPath = new URL(currentUrl).pathname.toLowerCase();
+    returnedToProfile = !currentPath.includes("/post/create");
+
+    // The post body is rendered in the profile feed, but Facebook may omit
+    // role="article" entirely. Do not inspect page text until composer is
+    // closed, preventing the draft preview from being mistaken for a post.
+    if (composerClosed && returnedToProfile) {
+      postVisible = await pageShowsCaption(page, caption);
+      if (postVisible) {
+        console.log("✅ Đã tìm thấy caption trong nội dung trang cá nhân.");
+        console.log("✅ Composer đã đóng và Facebook đã điều hướng khỏi composer.");
+        console.log("🎉 Xác nhận đăng bài Facebook cá nhân thành công.");
+        return;
+      }
+    }
+
+    if (composerClosed) {
+      console.log("ℹ️ Composer đã đóng; đang kiểm tra caption trong trang cá nhân...");
+    }
+
+    await page.waitForTimeout(1_000);
   }
 
+  const currentUrl = page.url();
   throw new PostClickUncertainError(
-    "Đã click Post nhưng không xác nhận được composer đã đóng."
+    `Đã click Post một lần nhưng chưa xác minh được caption mới sau 45 giây. ` +
+    `Composer ${composerClosed ? "đã đóng" : "vẫn đang mở"}; ` +
+    `đã rời composer ${returnedToProfile ? "có" : "chưa"}; ` +
+    `caption ${postVisible ? "đã tìm thấy" : "chưa tìm thấy"}; URL: ${currentUrl}. ` +
+    "Không tự động click lại để tránh đăng trùng."
   );
 }
 
@@ -1292,7 +1387,8 @@ async function postOne(
    * Chỉ tới đây mới click Post.
    */
   await publishPost(
-    page
+    page,
+    caption.fullCaption
   );
 
   console.log(
@@ -1469,8 +1565,19 @@ async function main(): Promise<void> {
     console.log(
       `📅 Hôm nay: ${new Date().toISOString().slice(0, 10)}`
     );
-const captionIndex =
+let captionIndex =
       state.nextCaptionIndex % captions.length;
+
+    // Recovery for a previous run that published successfully but failed
+    // before advancing the caption state. Avoid publishing the same caption twice.
+    if (await pageShowsCaption(page, captions[captionIndex].fullCaption)) {
+      console.log(
+        "🛡️ Caption đang chờ đã xuất hiện trên trang cá nhân; bỏ qua để tránh đăng trùng."
+      );
+      captionIndex = (captionIndex + 1) % captions.length;
+      state.nextCaptionIndex = captionIndex;
+      writeJson(STATE_FILE, state);
+    }
 
     const caption = captions[captionIndex];
 
